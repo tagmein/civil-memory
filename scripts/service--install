@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVICE_NAME="civil-memory.service"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+UID_NUM="$(id -u)"
+CURRENT_USER="$(id -un)"
+
+if [ "${UID_NUM}" -eq 0 ]; then
+ SYSTEM_SCOPE=1
+else
+ SYSTEM_SCOPE=0
+fi
+
+for arg in "$@"; do
+ case "${arg}" in
+  --system)
+   SYSTEM_SCOPE=1
+   ;;
+  --user)
+   SYSTEM_SCOPE=0
+   ;;
+  *)
+   echo "Error: unknown argument '${arg}' (supported: --user, --system)" >&2
+   exit 1
+   ;;
+ esac
+done
+
+if [ "${SYSTEM_SCOPE}" -eq 1 ] && [ "${UID_NUM}" -ne 0 ]; then
+ echo "Error: --system requires root privileges (try sudo ./scripts/service--install --system)." >&2
+ exit 1
+fi
+
+if ! command -v systemctl >/dev/null 2>&1; then
+ echo "Error: systemctl not found; systemd is required." >&2
+ exit 1
+fi
+
+node_major_of() {
+ local bin="$1"
+ [ -x "${bin}" ] || return 1
+ local major
+ major="$("${bin}" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+ [[ "${major}" =~ ^[0-9]+$ ]] || return 1
+ echo "${major}"
+}
+
+NODE_BIN=""
+if command -v node >/dev/null 2>&1; then
+ CANDIDATE="$(command -v node)"
+ if CAND_MAJOR="$(node_major_of "${CANDIDATE}")" && [ "${CAND_MAJOR}" -ge 18 ]; then
+  NODE_BIN="${CANDIDATE}"
+ fi
+fi
+
+if [ -z "${NODE_BIN}" ]; then
+ CANDIDATE_BINS=(
+  "${VOLTA_HOME:-${HOME}/.volta}/bin/node"
+  "${HOME}/.local/share/mise/shims/node"
+  "${HOME}/.asdf/shims/node"
+  "/usr/local/bin/node"
+  "/usr/bin/node"
+ )
+ while IFS= read -r ver_node; do
+  [ -n "${ver_node}" ] && CANDIDATE_BINS+=("${ver_node}")
+ done < <(
+  compgen -G "${NVM_DIR:-${HOME}/.nvm}/versions/node/*/bin/node" 2>/dev/null | sort -Vr || true
+  compgen -G "${HOME}/.local/share/fnm/node-versions/*/installation/bin/node" 2>/dev/null | sort -Vr || true
+  compgen -G "${HOME}/.fnm/node-versions/*/installation/bin/node" 2>/dev/null | sort -Vr || true
+ )
+ for cand in "${CANDIDATE_BINS[@]}"; do
+  if CAND_MAJOR="$(node_major_of "${cand}")" && [ "${CAND_MAJOR}" -ge 18 ]; then
+   NODE_BIN="${cand}"
+   break
+  fi
+ done
+fi
+
+if [ -z "${NODE_BIN}" ]; then
+ FOUND_VER="$(node --version 2>/dev/null || echo 'not found')"
+ echo "Error: Node.js 18+ is required (found: ${FOUND_VER})." >&2
+ exit 1
+fi
+NODE_DIR="$(dirname "${NODE_BIN}")"
+
+REQUIRED_DIST_FILES=(
+ "${REPO_DIR}/dist/kv/diskKV.js"
+ "${REPO_DIR}/dist/kv/httpKV.js"
+ "${REPO_DIR}/dist/kv/volatileKV.js"
+)
+
+MISSING_DIST_FILES=()
+for dist_file in "${REQUIRED_DIST_FILES[@]}"; do
+ if [ ! -s "${dist_file}" ]; then
+  MISSING_DIST_FILES+=("${dist_file#${REPO_DIR}/}")
+ fi
+done
+
+if [ "${#MISSING_DIST_FILES[@]}" -gt 0 ]; then
+ echo "Prebuilt file(s) missing (${MISSING_DIST_FILES[*]}), building civil-memory..."
+ if ! command -v npm >/dev/null 2>&1; then
+  echo "Error: prebuilt dist files are missing (${MISSING_DIST_FILES[*]}) and npm is not installed to build them." >&2
+  exit 1
+ fi
+ if [ ! -d "${REPO_DIR}/node_modules" ]; then
+  (cd "${REPO_DIR}" && npm install)
+ fi
+ (cd "${REPO_DIR}" && npm run build)
+
+ for dist_file in "${REQUIRED_DIST_FILES[@]}"; do
+  if [ ! -s "${dist_file}" ]; then
+   echo "Error: build finished, but ${dist_file#${REPO_DIR}/} is still missing or empty." >&2
+   exit 1
+  fi
+ done
+fi
+
+ENTRYPOINT="${REPO_DIR}/test/local/server-full.mjs"
+REQUIRED_RUNTIME_FILES=(
+ "${ENTRYPOINT}"
+ "${REPO_DIR}/test/local/collectRequestBody.mjs"
+ "${REPO_DIR}/test/local/index.html"
+ "${REPO_DIR}/test/local/favicon.ico"
+)
+for runtime_file in "${REQUIRED_RUNTIME_FILES[@]}"; do
+ if [ ! -f "${runtime_file}" ]; then
+  echo "Error: required runtime file not found at ${runtime_file}" >&2
+  exit 1
+ fi
+done
+
+if [ "${SYSTEM_SCOPE}" -eq 1 ]; then
+ SYSTEMCTL_CMD=(systemctl)
+ JOURNALCTL_CMD=(journalctl)
+ UNIT_DIR="/etc/systemd/system"
+ WANTED_BY="multi-user.target"
+else
+ SYSTEMCTL_CMD=(systemctl --user)
+ JOURNALCTL_CMD=(journalctl --user)
+ UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+ WANTED_BY="default.target"
+
+ if command -v loginctl >/dev/null 2>&1; then
+  LINGER_STATE="$(loginctl show-user "${CURRENT_USER}" -p Linger --value 2>/dev/null || true)"
+  if [ "${LINGER_STATE}" != "yes" ]; then
+   echo "Enabling systemd user linger for ${CURRENT_USER} so ${SERVICE_NAME} auto-starts on boot..."
+   if ! loginctl enable-linger "${CURRENT_USER}" 2>/dev/null; then
+    if command -v sudo >/dev/null 2>&1; then
+     sudo loginctl enable-linger "${CURRENT_USER}"
+    else
+     echo "Warning: could not enable linger without sudo; service may stop on logout." >&2
+    fi
+   fi
+  fi
+ fi
+
+ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${UID_NUM}}"
+ if [ ! -S "${XDG_RUNTIME_DIR}/bus" ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+   [ -S "${XDG_RUNTIME_DIR}/bus" ] && break
+   sleep 0.2
+  done
+ fi
+ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+ fi
+
+ if ! "${SYSTEMCTL_CMD[@]}" list-units >/dev/null 2>&1; then
+  echo "Error: cannot connect to systemd user manager for '${CURRENT_USER}'." >&2
+  echo "On minimal Debian/Ubuntu installs, install user session support and enable linger:" >&2
+  echo "  sudo apt-get update && sudo apt-get install -y dbus-user-session libpam-systemd" >&2
+  echo "  sudo loginctl enable-linger ${CURRENT_USER}" >&2
+  echo "(Or run as root with --system to install a system-wide systemd service.)" >&2
+  exit 1
+ fi
+fi
+
+UNIT_PATH="${UNIT_DIR}/${SERVICE_NAME}"
+mkdir -p "${UNIT_DIR}"
+
+EXTRA_ENV_LINES=""
+if [ -n "${PORT:-}" ]; then
+ EXTRA_ENV_LINES+="Environment=\"PORT=${PORT}\""$'\n'
+fi
+if [ -n "${HOST:-}" ]; then
+ EXTRA_ENV_LINES+="Environment=\"HOST=${HOST}\""$'\n'
+fi
+
+cat > "${UNIT_PATH}" <<EOF
+[Unit]
+Description=Civil Memory Local KV Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${REPO_DIR}
+${EXTRA_ENV_LINES}Environment="PATH=${NODE_DIR}:/usr/local/bin:/usr/bin:/bin"
+ExecStart="${NODE_BIN}" "${ENTRYPOINT}"
+Restart=always
+RestartSec=2
+SuccessExitStatus=0 143
+
+[Install]
+WantedBy=${WANTED_BY}
+EOF
+
+CURRENT_MAIN_PID="$("${SYSTEMCTL_CMD[@]}" show -p MainPID --value "${SERVICE_NAME}" 2>/dev/null || echo 0)"
+UNMANAGED_PIDS=()
+for proc_dir in /proc/[0-9]*; do
+ pid="${proc_dir#/proc/}"
+ [ "${pid}" = "$$" ] && continue
+ [ "${pid}" = "${CURRENT_MAIN_PID}" ] && continue
+ proc_cwd="$(readlink "${proc_dir}/cwd" 2>/dev/null || true)"
+ [ "${proc_cwd}" = "${REPO_DIR}" ] || continue
+ cmdline="$(tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)"
+ case "${cmdline}" in
+  *node*test/local/server-full.mjs*|*node*test/local/server.mjs*)
+   UNMANAGED_PIDS+=("${pid}")
+   ;;
+ esac
+done
+
+if [ "${#UNMANAGED_PIDS[@]}" -gt 0 ]; then
+ echo "Stopping unmanaged civil-memory process(es) in ${REPO_DIR}: ${UNMANAGED_PIDS[*]}"
+ kill "${UNMANAGED_PIDS[@]}" 2>/dev/null || true
+ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  still_running=0
+  for pid in "${UNMANAGED_PIDS[@]}"; do
+   if kill -0 "${pid}" 2>/dev/null; then
+    still_running=1
+    break
+   fi
+  done
+  [ "${still_running}" -eq 0 ] && break
+  sleep 0.2
+ done
+fi
+
+"${SYSTEMCTL_CMD[@]}" daemon-reload
+"${SYSTEMCTL_CMD[@]}" enable "${SERVICE_NAME}"
+"${SYSTEMCTL_CMD[@]}" restart "${SERVICE_NAME}"
+
+sleep 0.5
+if ! "${SYSTEMCTL_CMD[@]}" is-active --quiet "${SERVICE_NAME}"; then
+ echo "Error: ${SERVICE_NAME} failed to start. Recent logs:" >&2
+ if ! "${JOURNALCTL_CMD[@]}" -u "${SERVICE_NAME}" -n 30 --no-pager >&2 2>/dev/null; then
+  "${SYSTEMCTL_CMD[@]}" status --no-pager -l -n 30 "${SERVICE_NAME}" >&2 || true
+ fi
+ exit 1
+fi
+
+echo "Installed, enabled on boot, and started ${SERVICE_NAME} (${UNIT_PATH})"
+"${SYSTEMCTL_CMD[@]}" status --no-pager --lines=5 "${SERVICE_NAME}"

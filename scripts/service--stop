@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVICE_NAME="civil-memory.service"
+UID_NUM="$(id -u)"
+if [ "${UID_NUM}" -eq 0 ]; then
+ SYSTEM_SCOPE=1
+else
+ SYSTEM_SCOPE=0
+fi
+
+for arg in "$@"; do
+ case "${arg}" in
+  --system) SYSTEM_SCOPE=1 ;;
+  --user) SYSTEM_SCOPE=0 ;;
+  *)
+   echo "Error: unknown argument '${arg}' (supported: --user, --system)" >&2
+   exit 1
+   ;;
+ esac
+done
+
+if [ "${SYSTEM_SCOPE}" -eq 1 ]; then
+ SYSTEMCTL_CMD=(systemctl)
+else
+ SYSTEMCTL_CMD=(systemctl --user)
+ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${UID_NUM}}"
+ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+ fi
+fi
+
+"${SYSTEMCTL_CMD[@]}" stop "${SERVICE_NAME}"
+STATE="$("${SYSTEMCTL_CMD[@]}" is-active "${SERVICE_NAME}" 2>/dev/null || true)"
+echo "Stopped ${SERVICE_NAME} (state: ${STATE:-inactive})"

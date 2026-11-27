@@ -2,6 +2,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { dirname, join } from 'node:path'
 import querystring from 'node:querystring'
+import { fileURLToPath } from 'node:url'
 
 import { diskKV } from '../../dist/kv/diskKV.js'
 import { httpKV } from '../../dist/kv/httpKV.js'
@@ -15,12 +16,56 @@ const modeHttp = httpKV.name?.replace('KV', '')
 const modeVolatile = volatileKV.name?.replace('KV', '')
 
 const DEFAULT_PORT = 3333
+const DEFAULT_HOST = 'localhost'
 
-const TEST_DIR = dirname(import.meta.url).replace('file://', '')
+const TEST_DIR = dirname(fileURLToPath(import.meta.url))
+const REPO_DIR = join(TEST_DIR, '..', '..')
+const ENV_LOCAL_PATH = join(REPO_DIR, '.env.local')
 
 const STORAGE_DIR = join(TEST_DIR, '.tmp-kv')
 
+async function loadEnvFileIfExists(filePath) {
+ let content
+ try {
+  content = await readFile(filePath, 'utf-8')
+ } catch (err) {
+  if (err?.code === 'ENOENT') {
+   return
+  }
+  throw err
+ }
+
+ for (const rawLine of content.split(/\r?\n/)) {
+  let line = rawLine.trim()
+  if (!line || line.startsWith('#')) {
+   continue
+  }
+  if (line.startsWith('export ')) {
+   line = line.slice(7).trim()
+  }
+  const eqIndex = line.indexOf('=')
+  if (eqIndex <= 0) {
+   continue
+  }
+  const key = line.slice(0, eqIndex).trim()
+  let value = line.slice(eqIndex + 1).trim()
+  if (
+   (value.startsWith('"') && value.endsWith('"')) ||
+   (value.startsWith("'") && value.endsWith("'"))
+  ) {
+   value = value.slice(1, -1)
+  } else {
+   value = value.split(/\s+#/)[0].trim()
+  }
+  if (key && typeof process.env[key] === 'undefined') {
+   process.env[key] = value
+  }
+ }
+}
+
 async function main() {
+ await loadEnvFileIfExists(ENV_LOCAL_PATH)
+
  const indexHtml = (await readFile(join(TEST_DIR, 'index.html'))).toString(
   'utf-8'
  )
@@ -30,6 +75,13 @@ async function main() {
   Number.isFinite(portEnv) && portEnv >= 1 && portEnv < 65536
    ? portEnv
    : DEFAULT_PORT
+ const host = (process.env.HOST ?? '').trim() || DEFAULT_HOST
+ const configuredCorsOrigins = new Set(
+  (process.env.CORS_ALLOWED_ORIGINS ?? '')
+   .split(',')
+   .map((origin) => origin.trim())
+   .filter(Boolean)
+ )
 
  const volatileStore = volatileKV()
 
@@ -65,12 +117,16 @@ async function main() {
 
  function setCorsHeaders(request, response) {
   const requestOrigin = request.headers.origin
-  const allowedOrigin =
-   requestOrigin && requestOrigin.startsWith('http://localhost')
-    ? requestOrigin
-    : 'http://localhost:9090'
+  const isAllowedOrigin =
+   typeof requestOrigin === 'string' &&
+   (configuredCorsOrigins.has('*') ||
+    configuredCorsOrigins.has(requestOrigin) ||
+    requestOrigin === 'http://localhost' ||
+    requestOrigin.startsWith('http://localhost:'))
+  const allowedOrigin = isAllowedOrigin ? requestOrigin : 'http://localhost:9090'
 
   response.setHeader('Access-Control-Allow-Origin', allowedOrigin)
+  response.setHeader('Vary', 'Origin')
   response.setHeader(
    'Access-Control-Allow-Methods',
    'GET, POST, DELETE, OPTIONS'
@@ -153,9 +209,9 @@ async function main() {
   }
  })
 
- httpServer.listen(port, 'localhost', function () {
+ httpServer.listen(port, host, function () {
   console.log(
-   `Server running (and test suite ready) at http://localhost:${port}
+   `Server running (and test suite ready) at http://${host}:${port}
 
 Example URL parameters:
 
@@ -190,6 +246,7 @@ All API operations:
 
 main().catch(async function (e) {
  console.error(e)
+ await mkdir(STORAGE_DIR, { recursive: true })
  const errorFilePath = join(STORAGE_DIR, '.civil-memory-kv-error.txt')
  await writeFile(errorFilePath, e.stack)
  console.log(`Error details written to ${errorFilePath}`)
